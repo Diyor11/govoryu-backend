@@ -19,7 +19,10 @@ const store = await createStore(url).catch(e => stop(`Не получилось 
 
 const app = Fastify({ logger: true, bodyLimit: 2 * 1024 * 1024 });
 await app.register(api, { store, password: APP_PASSWORD, origins });
-await app.listen({ port: Number(PORT), host: '0.0.0.0' });
+// Без await: Vercel перехватывает listen() и не сообщает о запуске, await ждал бы вечно.
+app
+  .listen({ port: Number(PORT), host: '0.0.0.0' })
+  .catch(e => stop(`Не получилось запустить сервер: ${e.message}`));
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const)
   process.once(signal, async () => {
