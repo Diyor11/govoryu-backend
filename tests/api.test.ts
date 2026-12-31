@@ -3,66 +3,48 @@ import { after, before, test } from 'node:test';
 import Fastify from 'fastify';
 import pg from 'pg';
 import { api } from '../src/api.ts';
-import { createAuth } from '../src/auth.ts';
-import { createStore } from '../src/store.ts';
+import seed from '../src/seed.json' with { type: 'json' };
+import { KINDS, createStore } from '../src/store.ts';
 
 // Тесты очищают таблицу, поэтому берут только отдельную тестовую базу и никогда не читают .env.
 const url = process.env.TEST_DATABASE_URL;
-const PASSWORD = 'test-password-1';
 const data = (said: number) => ({ version: 1, days: { '2026-12-30': { said } } });
 
-test('вход: подпись, срок и смена пароля', () => {
-  const auth = createAuth(PASSWORD);
-  const now = 1_000_000;
-  const token = auth.login(PASSWORD, now)!;
-  assert.equal(auth.check(`Bearer ${token}`, now), true);
-  assert.equal(auth.check(`Bearer ${token}`, now + 91 * 86_400_000), false);
-  assert.equal(createAuth('another-password').check(`Bearer ${token}`, now), false);
-  assert.equal(auth.check(`Bearer 9${token}`, now), false);
-  for (const bad of [undefined, '', 'Bearer', 'Bearer .', `Bearer ${now * 9}.`, 'Bearer a.b'])
-    assert.equal(auth.check(bad, now), false);
-});
-
-test('вход: после 20 неверных попыток нужно подождать минуту', () => {
-  const auth = createAuth(PASSWORD);
-  for (let i = 0; i < 20; i++) assert.equal(auth.login('wrong', 100_000), null);
-  assert.equal(auth.login(PASSWORD, 100_000), 'wait');
-  assert.match(auth.login(PASSWORD, 170_000)!, /^\d+\./);
+test('начальное содержание: id не повторяются, ссылки ведут на существующие записи', () => {
+  for (const kind of KINDS) {
+    const ids = seed[kind].map(x => x.id);
+    assert.ok(ids.length);
+    assert.equal(new Set(ids).size, ids.length);
+  }
+  const topics = new Set(seed.topics.map(t => t.id));
+  const lines = new Set(seed.lines.map(l => l.id));
+  assert.ok(seed.cards.every(c => topics.has(c.topic)));
+  assert.ok(seed.topics.every(t => lines.has(String(t.l))));
+  // У каждой изученной темы есть фразы
+  for (const t of seed.topics) if (!('plan' in t)) assert.ok(seed.cards.some(c => c.topic === t.id), t.id);
 });
 
 test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t => {
   let store: Awaited<ReturnType<typeof createStore>>;
   const app = Fastify();
-  let headers: Record<string, string>;
   before(async () => {
     const c = new pg.Client(url);
     await c.connect();
-    await c.query('drop table if exists progress');
+    await c.query('drop table if exists progress, content');
     await c.end();
     store = await createStore(url!);
-    await app.register(api, { store, password: PASSWORD, origins: ['https://site.example'] });
-    const r = await app.inject({ method: 'POST', url: '/login', payload: { password: PASSWORD } });
-    headers = { authorization: `Bearer ${r.json().token}` };
+    await app.register(api, { store, origins: ['https://site.example'] });
   });
   after(async () => {
     await app.close();
     await store.close();
   });
-  const get = () => app.inject({ url: '/progress', headers });
+  const get = () => app.inject({ url: '/progress' });
   const put = (version: unknown, d: unknown) =>
-    app.inject({ method: 'PUT', url: '/progress', headers, payload: { version, data: d } as object });
-
-  await t.test('без входа данные закрыты', async () => {
-    assert.equal((await app.inject({ url: '/progress' })).statusCode, 401);
-    assert.equal(
-      (await app.inject({ method: 'PUT', url: '/progress', payload: { version: 0, data: data(1) } })).statusCode,
-      401,
-    );
-    assert.equal((await app.inject({ method: 'POST', url: '/login', payload: { password: 'no' } })).statusCode, 401);
-    assert.deepEqual((await get()).json(), { version: 0, data: null });
-  });
+    app.inject({ method: 'PUT', url: '/progress', payload: { version, data: d } as object });
 
   await t.test('сохранение, конфликт и повтор', async () => {
+    assert.deepEqual((await get()).json(), { version: 0, data: null });
     assert.deepEqual((await put(0, data(1))).json(), { version: 1 });
     assert.deepEqual((await put(1, data(2))).json(), { version: 2 });
     assert.equal((await put(1, data(9))).statusCode, 409); // старая версия с другого устройства
@@ -88,5 +70,68 @@ test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t 
       (await app.inject({ url: '/health', headers: { origin } })).headers['access-control-allow-origin'];
     assert.equal(await h('https://site.example'), 'https://site.example');
     assert.equal(await h('https://evil.example'), undefined);
+  });
+
+  const send = (method: 'POST' | 'PUT' | 'DELETE', url: string, payload?: object) => app.inject({ method, url, payload });
+  const list = async (url: string) => (await app.inject({ url })).json();
+
+  await t.test('начальное содержание попадает в базу один раз и в том же порядке', async () => {
+    const all = await list('/content');
+    for (const kind of KINDS) assert.deepEqual(all[kind], seed[kind]);
+    await (await createStore(url!)).close(); // второй запуск сервера
+    assert.equal((await list('/words')).length, seed.words.length);
+  });
+
+  await t.test('запись можно добавить, изменить и удалить', async () => {
+    const r = await send('POST', '/words', { sheet: 18, ru: 'слово', tr: 'word' });
+    assert.equal(r.statusCode, 201);
+    const [word] = r.json();
+    assert.deepEqual(word, { id: word.id, sheet: 18, ru: 'слово', tr: 'word', ex: '' });
+    assert.deepEqual((await list('/words')).at(-1), word);
+    const changed = { sheet: 18, ru: 'слово', tr: 'word', ex: 'Новое слово.' };
+    assert.deepEqual((await send('PUT', `/words/${word.id}`, changed)).json(), { ...changed, id: word.id });
+    assert.deepEqual((await list('/words')).at(-1), { ...changed, id: word.id });
+    assert.equal((await send('DELETE', `/words/${word.id}`)).statusCode, 204);
+    assert.equal((await list('/words')).length, seed.words.length);
+    assert.equal((await send('DELETE', `/words/${word.id}`)).statusCode, 404);
+    assert.equal((await send('PUT', '/words/none', changed)).statusCode, 404);
+  });
+
+  await t.test('id с кириллицей и пробелом работает в адресе', async () => {
+    const id = '18:новое слово?';
+    assert.equal((await send('POST', '/words', { id, sheet: 18, ru: 'а', tr: 'b' })).statusCode, 201);
+    assert.equal((await send('DELETE', `/words/${encodeURIComponent(id)}`)).statusCode, 204);
+  });
+
+  await t.test('список добавляется целиком или никак', async () => {
+    const card = (id: string, topic = 'case') => ({ id, topic, en: 'Hi', ru: 'Привет' });
+    assert.equal((await send('POST', '/cards', [card('new-1'), card('case-1')])).statusCode, 409);
+    assert.equal((await send('POST', '/cards', [card('new-1'), card('new-2', 'none')])).statusCode, 400);
+    assert.equal((await list('/cards')).length, seed.cards.length);
+    assert.equal((await send('POST', '/cards', [card('new-1'), card('new-2')])).statusCode, 201);
+    assert.equal((await list('/cards')).length, seed.cards.length + 2);
+  });
+
+  await t.test('неправильная запись не попадает в базу', async () => {
+    const bad: [string, object][] = [
+      ['/words', { sheet: 1, ru: 'а' }],
+      ['/words', { sheet: 'x', ru: 'а', tr: 'b' }],
+      ['/words', []],
+      ['/errors', { good: '' }],
+      ['/topics', { l: 9, name: 'а', en: 'b' }],
+      ['/lines', { name: 'без номера' }],
+      ['/cards', { id: 'a/b', topic: 'case', en: 'a', ru: 'б' }],
+    ];
+    for (const [url, body] of bad) assert.equal((await send('POST', url, body)).statusCode, 400, url);
+    assert.equal((await send('PUT', '/cards/case-1', { topic: 'none', en: 'a', ru: 'б' })).statusCode, 400);
+  });
+
+  await t.test('тему с фразами и линию с темами удалить нельзя', async () => {
+    assert.equal((await send('DELETE', '/topics/case')).statusCode, 409);
+    assert.equal((await send('DELETE', '/lines/1')).statusCode, 409);
+    assert.equal((await send('POST', '/lines', { id: '4', name: 'Новая' })).statusCode, 201);
+    assert.equal((await send('POST', '/topics', { id: 'tmp', l: 4, name: 'Тема', en: 'Topic' })).statusCode, 201);
+    assert.equal((await send('DELETE', '/topics/tmp')).statusCode, 204);
+    assert.equal((await send('DELETE', '/lines/4')).statusCode, 204);
   });
 });
