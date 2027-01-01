@@ -7,8 +7,8 @@ export interface Saved {
   data: unknown;
 }
 
-/** Содержание сайта: линии маршрута, темы, фразы, слова, частые ошибки */
-export const KINDS = ['lines', 'topics', 'cards', 'words', 'errors'] as const;
+/** Содержание сайта: линии маршрута, темы, фразы, таблицы слов, слова, частые ошибки */
+export const KINDS = ['lines', 'topics', 'cards', 'sheets', 'words', 'errors'] as const;
 export type Kind = (typeof KINDS)[number];
 export interface Item {
   id: string;
@@ -19,10 +19,13 @@ export interface Store {
   load(): Promise<Saved>;
   /** Новая версия или null, если на сервере уже есть другие, более новые данные */
   save(version: number, data: unknown): Promise<number | null>;
-  /** Записи в том порядке, в котором их добавляли. Без kind отдаёт всё содержание. */
+  /** Записи в том порядке, в котором их добавляли. Без kind отдаёт всё содержание, но без поля more. */
   list(kind?: Kind): Promise<Record<Kind, Item[]>>;
+  get(kind: Kind, id: string): Promise<Item | null>;
   /** Добавляет все записи или ни одной. false, если такой id уже есть */
   add(kind: Kind, items: Item[]): Promise<boolean>;
+  /** Заменяет весь список сразу: либо новый список целиком, либо всё остаётся как было */
+  swap(kind: Kind, items: Item[]): Promise<void>;
   /** false, если записи с таким id нет */
   replace(kind: Kind, item: Item): Promise<boolean>;
   remove(kind: Kind, id: string): Promise<boolean>;
@@ -51,8 +54,8 @@ export async function createStore(url: string) {
       primary key (kind, id)
     )`);
 
-  const insert = (rows: [Kind, Item][], end = '') =>
-    pool.query(
+  const insert = (rows: [Kind, Item][], end = '', db: pg.Pool | pg.PoolClient = pool) =>
+    db.query(
       `insert into content (kind, id, data)
        select k, i, d from unnest($1::text[], $2::text[], $3::jsonb[]) with ordinality as t (k, i, d, n) order by n ${end}`,
       [
@@ -98,12 +101,19 @@ export async function createStore(url: string) {
 
     async list(kind) {
       const { rows } = await pool.query<{ kind: Kind; id: string; data: object }>(
-        'select kind, id, data from content where $1::text is null or kind = $1 order by pos',
-        [kind ?? null],
+        kind
+          ? 'select kind, id, data from content where kind = $1 order by pos'
+          : `select kind, id, data - 'more' as data from content order by pos`,
+        kind ? [kind] : [],
       );
-      const all: Record<Kind, Item[]> = { lines: [], topics: [], cards: [], words: [], errors: [] };
+      const all: Record<Kind, Item[]> = { lines: [], topics: [], cards: [], sheets: [], words: [], errors: [] };
       for (const r of rows) all[r.kind].push({ id: r.id, ...r.data });
       return all;
+    },
+
+    async get(kind, id) {
+      const { rows } = await pool.query<{ data: object }>('select data from content where kind = $1 and id = $2', [kind, id]);
+      return rows[0] ? { id, ...rows[0].data } : null;
     },
 
     async add(kind, items) {
@@ -113,6 +123,25 @@ export async function createStore(url: string) {
       } catch (e) {
         if ((e as { code?: string }).code === '23505') return false; // такой id уже есть
         throw e;
+      }
+    },
+
+    async swap(kind, items) {
+      const db = await pool.connect();
+      try {
+        await db.query('begin');
+        await db.query('delete from content where kind = $1', [kind]);
+        await insert(
+          items.map(item => [kind, item]),
+          '',
+          db,
+        );
+        await db.query('commit');
+      } catch (e) {
+        await db.query('rollback');
+        throw e;
+      } finally {
+        db.release();
       }
     },
 

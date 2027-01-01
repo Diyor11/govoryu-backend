@@ -20,6 +20,8 @@ test('начальное содержание: id не повторяются, �
   const lines = new Set(seed.lines.map(l => l.id));
   assert.ok(seed.cards.every(c => topics.has(c.topic)));
   assert.ok(seed.topics.every(t => lines.has(String(t.l))));
+  const sheets = new Set(seed.sheets.map(x => x.id));
+  assert.ok(seed.words.every(w => sheets.has(String(w.sheet))));
   for (const e of seed.errors) assert.ok(topics.has(e.topic), e.id);
   // В проверке есть пропуск, и правильный ответ стоит среди вариантов
   for (const t of seed.topics)
@@ -33,7 +35,7 @@ test('начальное содержание: id не повторяются, �
 
 test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t => {
   let store: Awaited<ReturnType<typeof createStore>>;
-  const app = Fastify();
+  const app = Fastify({ bodyLimit: 2 * 1024 * 1024 });
   before(async () => {
     const c = new pg.Client(url);
     await c.connect();
@@ -84,7 +86,12 @@ test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t 
 
   await t.test('начальное содержание попадает в базу один раз и в том же порядке', async () => {
     const all = await list('/content');
-    for (const kind of KINDS) assert.deepEqual(all[kind], seed[kind]);
+    for (const kind of KINDS)
+      assert.deepEqual(
+        all[kind],
+        seed[kind].map(({ more: _, ...x }: { more?: object }) => x),
+      );
+    assert.deepEqual(await list('/words'), seed.words);
     await (await createStore(url!)).close(); // второй запуск сервера
     assert.equal((await list('/words')).length, seed.words.length);
   });
@@ -102,6 +109,27 @@ test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t 
     assert.equal((await list('/words')).length, seed.words.length);
     assert.equal((await send('DELETE', `/words/${word.id}`)).statusCode, 404);
     assert.equal((await send('PUT', '/words/none', changed)).statusCode, 404);
+  });
+
+  await t.test('подробности слова приходят только по его адресу', async () => {
+    const word = seed.words[0];
+    assert.ok('more' in word);
+    assert.deepEqual(await list(`/words/${encodeURIComponent(word.id)}`), word);
+    assert.equal((await app.inject({ url: '/words/none' })).statusCode, 404);
+  });
+
+  await t.test('все слова заменяются сразу или остаются прежними', async () => {
+    const part = [...seed.words.slice(0, 3)].reverse();
+    assert.deepEqual((await send('PUT', '/words', part)).json(), { count: 3 });
+    assert.deepEqual(await list('/words'), part);
+    const again = await send('PUT', '/words', [part[0], part[0]]);
+    assert.equal(again.statusCode, 409);
+    for (const bad of [[], [{ sheet: 1, ru: 'а', tr: 'b' }], [{ id: 'x', ru: 'а' }]])
+      assert.equal((await send('PUT', '/words', bad)).statusCode, 400);
+    await assert.rejects(store.swap('words', [part[0], part[0]])); // ошибка в середине замены
+    assert.deepEqual(await list('/words'), part);
+    assert.deepEqual((await send('PUT', '/words', seed.words)).json(), { count: seed.words.length });
+    assert.deepEqual(await list('/words'), seed.words);
   });
 
   await t.test('id с кириллицей и пробелом работает в адресе', async () => {
@@ -141,6 +169,8 @@ test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t 
       ['/errors', { good: '' }],
       ['/topics', { l: 9, name: 'а', en: 'b' }],
       ['/lines', { name: 'без номера' }],
+      ['/sheets', { name: 'без номера' }],
+      ['/sheets', { id: '01', name: 'а' }],
       ['/cards', { id: 'a/b', topic: 'case', en: 'a', ru: 'б' }],
     ];
     for (const [url, body] of bad) assert.equal((await send('POST', url, body)).statusCode, 400, url);

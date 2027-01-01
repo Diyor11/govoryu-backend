@@ -11,7 +11,7 @@ const listOf = (required: string[], properties: object) => ({
   items: { type: 'object', additionalProperties: false, required, properties },
 });
 /** Текст на двух языках сайта */
-const BOTH = { required: ['ru'], properties: { ru: text(500), en: optional(500) } };
+const BOTH = { required: ['ru'], properties: { ru: text(500), en: { type: 'string', maxLength: 500 } } };
 const both = { type: 'object', additionalProperties: false, ...BOTH };
 
 /** Какие поля есть у записи. Лишние поля отбрасываются. */
@@ -62,6 +62,7 @@ const FIELDS: Record<Kind, { required: string[]; properties: object }> = {
     required: ['topic', 'en', 'ru'],
     properties: { topic: text(100), en: text(500), ru: text(500), hint: optional(500), mine: { type: 'boolean' } },
   },
+  sheets: { required: ['name'], properties: { name: text(100), en: optional(100), fresh: { type: 'boolean' } } },
   words: {
     required: ['sheet', 'ru', 'tr'],
     properties: {
@@ -69,6 +70,25 @@ const FIELDS: Record<Kind, { required: string[]; properties: object }> = {
       ru: text(200),
       tr: text(300),
       ex: optional(1000),
+      ask: { type: 'string', maxLength: 200 },
+      use: { type: 'string', maxLength: 300 },
+      more: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          acc: text(200),
+          kind: both,
+          case: both,
+          desc: both,
+          ex: listOf(BOTH.required, BOTH.properties),
+          sim: listOf(['ru', 'tr', 'why'], { ru: text(200), tr: text(300), why: both }),
+          forms: listOf(['t', 'c', 'r'], {
+            t: both,
+            c: { type: 'array', maxItems: 10, items: both },
+            r: { type: 'array', maxItems: 20, items: { type: 'array', maxItems: 10, items: text(100) } },
+          }),
+        },
+      },
     },
   },
   errors: {
@@ -83,8 +103,12 @@ const PARENT: Partial<Record<Kind, { kind: Kind; field: string }>> = {
   topics: { kind: 'lines', field: 'l' },
 };
 
-// id линии = её номер. Остальные id можно не присылать: сервер придумает сам.
-const ID = { lines: { type: 'string', pattern: '^[1-9][0-9]?$' }, other: { type: 'string', pattern: '^[^/]{1,100}$' } };
+// id линии и таблицы слов это номер. Остальные id можно не присылать: сервер придумает сам.
+const ID: Partial<Record<Kind, object>> = {
+  lines: { type: 'string', pattern: '^[1-9][0-9]?$' },
+  sheets: { type: 'string', pattern: '^(0|[1-9][0-9]{0,2})$' },
+};
+const ANY_ID = { type: 'string', pattern: '^[^/]{1,100}$' };
 
 /** GET /content отдаёт всё сразу, а /cards, /words и другие адреса меняют содержание без пересборки сайта. */
 export async function content(app: FastifyInstance, { store }: { store: Store }) {
@@ -102,9 +126,15 @@ export async function content(app: FastifyInstance, { store }: { store: Store })
   for (const kind of KINDS) {
     const { required, properties } = FIELDS[kind];
     const base = { type: 'object', additionalProperties: false };
-    const id = kind === 'lines' ? ID.lines : ID.other;
+    const id = ID[kind] ?? ANY_ID;
 
     app.get(`/${kind}`, async () => (await store.list(kind))[kind]);
+
+    app.get<{ Params: { id: string } }>(
+      `/${kind}/:id`,
+      async (req, reply) =>
+        (await store.get(kind, req.params.id)) ?? reply.code(404).send({ error: 'Такой записи нет' }),
+    );
 
     // Можно прислать одну запись или список до 500 записей
     app.post<{ Body: (Omit<Item, 'id'> & { id?: string })[] }>(
@@ -120,7 +150,7 @@ export async function content(app: FastifyInstance, { store }: { store: Store })
             maxItems: 500,
             items: {
               ...base,
-              required: kind === 'lines' ? ['id', ...required] : required,
+              required: ID[kind] ? ['id', ...required] : required,
               properties: { id, ...properties },
             },
           },
@@ -157,4 +187,31 @@ export async function content(app: FastifyInstance, { store }: { store: Store })
       return reply.code(204).send();
     });
   }
+
+  // Слов около тысячи. Замена одним запросом не оставляет сайт без слов, если связь оборвётся.
+  const { required, properties } = FIELDS.words;
+  app.put<{ Body: Item[] }>(
+    '/words',
+    {
+      schema: {
+        body: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 5000,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id', ...required],
+            properties: { id: ANY_ID, ...properties },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      if (new Set(req.body.map(w => w.id)).size < req.body.length)
+        return reply.code(409).send({ error: 'id повторяются' });
+      await store.swap('words', req.body);
+      return { count: req.body.length };
+    },
+  );
 }
