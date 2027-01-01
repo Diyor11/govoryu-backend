@@ -20,6 +20,13 @@ test('начальное содержание: id не повторяются, �
   const lines = new Set(seed.lines.map(l => l.id));
   assert.ok(seed.cards.every(c => topics.has(c.topic)));
   assert.ok(seed.topics.every(t => lines.has(String(t.l))));
+  for (const e of seed.errors) assert.ok(topics.has(e.topic), e.id);
+  // В проверке есть пропуск, и правильный ответ стоит среди вариантов
+  for (const t of seed.topics)
+    for (const c of ('check' in t && t.check) || []) {
+      assert.equal(c.text.split('___').length, 2, c.text);
+      assert.ok(c.options.includes(c.answer), c.text);
+    }
   // У каждой изученной темы есть фразы
   for (const t of seed.topics) if (!('plan' in t)) assert.ok(seed.cards.some(c => c.topic === t.id), t.id);
 });
@@ -110,6 +117,20 @@ test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t 
     assert.equal((await list('/cards')).length, seed.cards.length);
     assert.equal((await send('POST', '/cards', [card('new-1'), card('new-2')])).statusCode, 201);
     assert.equal((await list('/cards')).length, seed.cards.length + 2);
+  });
+
+  await t.test('подробная тема сохраняется без потерь, проверка без пропуска не принимается', async () => {
+    const { id, ...topic } = seed.topics.find(x => x.id === 'mov')!;
+    assert.deepEqual((await send('PUT', `/topics/${id}`, topic)).json(), { ...topic, id });
+    assert.deepEqual((await list('/topics')).find((x: { id: string }) => x.id === id), { ...topic, id });
+    const { id: error, ...rest } = seed.errors[0];
+    assert.deepEqual((await send('PUT', `/errors/${error}`, rest)).json(), { ...rest, id: error });
+    const check = [{ text: 'Без пропуска', options: ['а', 'б'], answer: 'а', why: { ru: 'в' } }];
+    assert.equal((await send('PUT', `/topics/${id}`, { ...topic, check })).statusCode, 400);
+  });
+
+  await t.test('сервер сообщает свою версию', async () => {
+    assert.match((await list('/health')).version, /^\d+\.\d+\.\d+$/);
   });
 
   await t.test('неправильная запись не попадает в базу', async () => {

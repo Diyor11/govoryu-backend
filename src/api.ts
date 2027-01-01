@@ -1,6 +1,7 @@
 import cors from '@fastify/cors';
 import type { FastifyInstance } from 'fastify';
 import { content } from './content.ts';
+import pkg from '../package.json' with { type: 'json' };
 import type { Store } from './store.ts';
 
 interface Options {
@@ -13,7 +14,7 @@ export async function api(app: FastifyInstance, { store, origins }: Options) {
   await app.register(cors, { origin: origins, methods: ['GET', 'PUT', 'POST', 'DELETE'], maxAge: 86_400 });
   await app.register(content, { store });
 
-  app.get('/health', async () => ({ ok: true }));
+  app.get('/health', async () => ({ ok: true, version: pkg.version }));
 
   app.get('/progress', () => store.load());
 

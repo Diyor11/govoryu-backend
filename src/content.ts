@@ -5,17 +5,28 @@ import { KINDS, type Item, type Kind, type Store } from './store.ts';
 const text = (max: number) => ({ type: 'string', minLength: 1, maxLength: max });
 const optional = (max: number) => ({ type: 'string', maxLength: max, default: '' });
 const list = { type: 'array', maxItems: 100, items: text(1000) };
+const listOf = (required: string[], properties: object) => ({
+  type: 'array',
+  maxItems: 100,
+  items: { type: 'object', additionalProperties: false, required, properties },
+});
+/** Текст на двух языках сайта */
+const BOTH = { required: ['ru'], properties: { ru: text(500), en: optional(500) } };
+const both = { type: 'object', additionalProperties: false, ...BOTH };
 
 /** Какие поля есть у записи. Лишние поля отбрасываются. */
 const FIELDS: Record<Kind, { required: string[]; properties: object }> = {
-  lines: { required: ['name'], properties: { name: text(100), note: optional(200) } },
+  lines: { required: ['name'], properties: { name: text(100), en: optional(100), note: optional(200) } },
   topics: {
     required: ['l', 'name', 'en'],
     properties: {
       l: { type: 'integer', minimum: 1, maximum: 99 },
       name: text(200),
       en: text(500),
+      short: both,
       rules: list,
+      choose: listOf(['when', 'form', 'ex'], { when: both, form: text(200), ex: text(500) }),
+      marks: listOf(['form', 'words'], { form: text(200), words: list }),
       tables: {
         type: 'array',
         maxItems: 20,
@@ -24,7 +35,8 @@ const FIELDS: Record<Kind, { required: string[]; properties: object }> = {
           required: ['t', 'h', 'r'],
           properties: {
             t: text(200),
-            h: list,
+            en: text(200),
+            h: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 1000 } },
             r: {
               type: 'array',
               maxItems: 200,
@@ -34,6 +46,15 @@ const FIELDS: Record<Kind, { required: string[]; properties: object }> = {
         },
       },
       ex: list,
+      examples: listOf(BOTH.required, BOTH.properties),
+      errs: listOf(['bad', 'good', 'why'], { bad: text(500), good: text(500), why: both }),
+      phrases: listOf(BOTH.required, BOTH.properties),
+      check: listOf(['text', 'options', 'answer', 'why'], {
+        text: { ...text(500), pattern: '___' },
+        options: { ...list, minItems: 2, maxItems: 6 },
+        answer: text(200),
+        why: both,
+      }),
       plan: list,
     },
   },
@@ -50,7 +71,10 @@ const FIELDS: Record<Kind, { required: string[]; properties: object }> = {
       ex: optional(1000),
     },
   },
-  errors: { required: ['good'], properties: { bad: optional(500), good: text(500), rule: optional(500) } },
+  errors: {
+    required: ['good'],
+    properties: { bad: optional(500), good: text(500), rule: optional(500), en: optional(500), topic: optional(100) },
+  },
 };
 
 /** Запись ссылается на другую: фраза на тему, тема на линию */
