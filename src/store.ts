@@ -22,6 +22,8 @@ export interface Store {
   /** Записи в том порядке, в котором их добавляли. Без kind отдаёт всё содержание, но без поля more. */
   list(kind?: Kind): Promise<Record<Kind, Item[]>>;
   get(kind: Kind, id: string): Promise<Item | null>;
+  /** Записи, у которых поле field равно value, в том же порядке и без поля more */
+  where(kind: Kind, field: string, value: string): Promise<Item[]>;
   /** Добавляет все записи или ни одной. false, если такой id уже есть */
   add(kind: Kind, items: Item[]): Promise<boolean>;
   /** Заменяет весь список сразу: либо новый список целиком, либо всё остаётся как было */
@@ -114,6 +116,14 @@ export async function createStore(url: string) {
     async get(kind, id) {
       const { rows } = await pool.query<{ data: object }>('select data from content where kind = $1 and id = $2', [kind, id]);
       return rows[0] ? { id, ...rows[0].data } : null;
+    },
+
+    async where(kind, field, value) {
+      const { rows } = await pool.query<{ id: string; data: object }>(
+        "select id, data - 'more' as data from content where kind = $1 and data ->> $2::text = $3 order by pos",
+        [kind, field, value],
+      );
+      return rows.map(r => ({ id: r.id, ...r.data }));
     },
 
     async add(kind, items) {

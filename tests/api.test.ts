@@ -4,7 +4,7 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import { api } from '../src/api.ts';
 import seed from '../src/seed.json' with { type: 'json' };
-import { KINDS, createStore } from '../src/store.ts';
+import { KINDS, createStore, type Item, type Store } from '../src/store.ts';
 
 // Тесты очищают таблицу, поэтому берут только отдельную тестовую базу и никогда не читают .env.
 const url = process.env.TEST_DATABASE_URL;
@@ -31,6 +31,93 @@ test('начальное содержание: id не повторяются, �
     }
   // У каждой изученной темы есть фразы
   for (const t of seed.topics) if (!('plan' in t)) assert.ok(seed.cards.some(c => c.topic === t.id), t.id);
+});
+
+test('страница слова: все поля сохраняются без потерь, неполные не принимаются', async () => {
+  // База не нужна: проверяем только, какие поля пропускает API
+  let saved: Item | null = null;
+  const store = {
+    get: async () => saved,
+    replace: async (_: string, item: Item) => {
+      saved = item;
+      return true;
+    },
+  } as unknown as Store;
+  const app = Fastify();
+  await app.register(api, { store, origins: [] });
+  const ex = { ru: 'Он предложил мне чай.', en: 'He offered me tea.' };
+  const more = {
+    acc: 'предлага́ть / предложи́ть',
+    means: [
+      { tr: 'to offer', uz: 'taklif qilmoq', desc: { ru: 'Дать выбор.', en: 'To give a choice.' }, ex },
+      { tr: 'to suggest', desc: { ru: 'Сказать идею.' } },
+    ],
+    uses: [{ form: 'предложить кому? что?', ex }],
+    aspect: [{ ru: 'предложить', kind: 'СВ', when: { ru: 'Один раз.', en: 'Once.' }, ex }],
+    err: { bad: 'предложил меня', good: 'предложил мне', why: { ru: 'Кому? Дательный падеж.' } },
+    phrases: [{ ru: 'Что ты предлагаешь?', en: 'What do you suggest?' }],
+  };
+  const word = { sheet: 0, ru: 'предлагать / предложить', tr: 'to offer', ex: ex.ru, more };
+  const put = (m: object) => app.inject({ method: 'PUT', url: '/words/w', payload: { ...word, more: m } });
+  assert.equal((await put(more)).statusCode, 200);
+  assert.deepEqual((await app.inject({ url: '/words/w' })).json(), { ...word, id: 'w' });
+  const bad = [
+    { means: [{ tr: 'to offer' }] },
+    { uses: [{ form: 'кому?' }] },
+    { aspect: [{ ru: 'предложить', kind: 'СВ', ex }] },
+    { err: { bad: 'а', good: 'б' } },
+    { phrases: [{ en: 'no Russian' }] },
+  ];
+  for (const m of bad) assert.equal((await put(m)).statusCode, 400, JSON.stringify(m));
+  await app.close();
+});
+
+test('первая загрузка лёгкая, остальное приходит частями, повтор не скачивается', async () => {
+  const light = ({ more: _, ...x }: Item) => x as Item;
+  const all = Object.fromEntries(KINDS.map(k => [k, (seed[k] as Item[]).map(light)])) as Record<string, Item[]>;
+  const store = {
+    list: async () => all,
+    get: async (kind: string, id: string) => all[kind].find(x => x.id === id) ?? null,
+    where: async (kind: string, field: string, value: string) => all[kind].filter(x => String(x[field]) === value),
+  } as unknown as Store;
+  const app = Fastify();
+  await app.register(api, { store, origins: ['https://site.example'] });
+  const get = (url: string, headers = {}) => app.inject({ url, headers });
+
+  const start = await get('/start');
+  const s = start.json();
+  assert.deepEqual(Object.keys(s).sort(), ['lines', 'sheets', 'topics', 'words']);
+  assert.equal(s.words.length, seed.words.length);
+  const allowed = (list: object[], keys: string[]) =>
+    assert.ok(list.every(x => Object.keys(x).every(k => keys.includes(k))));
+  allowed(s.words, ['id', 'sheet', 'ru', 'tr', 'ask']);
+  allowed(s.topics, ['id', 'l', 'name', 'en', 'short', 'test']);
+  for (const t of s.topics) {
+    const check = (all.topics.find(x => x.id === t.id)!.check ?? []) as unknown[];
+    assert.equal(t.test, check.length ? true : undefined, t.id);
+  }
+
+  const table = (await get('/words?sheet=0')).json();
+  assert.deepEqual(table, all.words.filter(w => w.sheet === 0));
+  assert.ok(table.length && !('more' in table[0]));
+  assert.equal((await get('/words?sheet=x')).statusCode, 400);
+  const page = (await get('/topics/case/page')).json();
+  assert.deepEqual(page.topic, all.topics.find(t => t.id === 'case'));
+  assert.ok(page.cards.length && page.cards.every((c: Item) => c.topic === 'case'));
+  assert.deepEqual(page.errors, all.errors.filter(e => e.topic === 'case'));
+  assert.equal((await get('/topics/none/page')).statusCode, 404);
+
+  const etag = String(start.headers.etag);
+  assert.equal(start.headers['cache-control'], 'no-cache');
+  for (const tag of [etag, `W/${etag}`, `"old", W/${etag}`]) {
+    const again = await get('/start', { 'if-none-match': tag, origin: 'https://site.example' });
+    assert.equal(again.statusCode, 304);
+    assert.equal(again.body, '');
+    assert.equal(again.headers['access-control-allow-origin'], 'https://site.example');
+  }
+  assert.equal((await get('/start', { 'if-none-match': '"old"' })).statusCode, 200);
+  assert.equal((await get('/words/none')).headers.etag, undefined);
+  await app.close();
 });
 
 test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t => {
@@ -109,6 +196,16 @@ test('API с базой', { skip: !url && 'нет TEST_DATABASE_URL' }, async t 
     assert.equal((await list('/words')).length, seed.words.length);
     assert.equal((await send('DELETE', `/words/${word.id}`)).statusCode, 404);
     assert.equal((await send('PUT', '/words/none', changed)).statusCode, 404);
+  });
+
+  await t.test('слова таблицы и страница темы приходят из базы по частям', async () => {
+    assert.deepEqual(
+      await list('/words?sheet=0'),
+      seed.words.filter(w => w.sheet === 0).map(({ more: _, ...w }) => w),
+    );
+    const page = await list('/topics/case/page');
+    assert.deepEqual(page.cards, seed.cards.filter(c => c.topic === 'case'));
+    assert.deepEqual(page.errors, seed.errors.filter(e => e.topic === 'case'));
   });
 
   await t.test('подробности слова приходят только по его адресу', async () => {

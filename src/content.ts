@@ -82,6 +82,16 @@ const FIELDS: Record<Kind, { required: string[]; properties: object }> = {
           desc: both,
           ex: listOf(BOTH.required, BOTH.properties),
           sim: listOf(['ru', 'tr', 'why'], { ru: text(200), tr: text(300), why: both }),
+          means: listOf(['tr', 'desc'], { tr: text(300), uz: { type: 'string', maxLength: 300 }, desc: both, ex: both }),
+          uses: listOf(['form', 'ex'], { form: text(200), ex: both }),
+          aspect: listOf(['ru', 'kind', 'when', 'ex'], { ru: text(200), kind: text(20), when: both, ex: both }),
+          err: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['bad', 'good', 'why'],
+            properties: { bad: text(300), good: text(300), why: both },
+          },
+          phrases: listOf(BOTH.required, BOTH.properties),
           forms: listOf(['t', 'c', 'r'], {
             t: both,
             c: { type: 'array', maxItems: 10, items: both },
@@ -110,9 +120,38 @@ const ID: Partial<Record<Kind, object>> = {
 };
 const ANY_ID = { type: 'string', pattern: '^[^/]{1,100}$' };
 
-/** GET /content отдаёт всё сразу, а /cards, /words и другие адреса меняют содержание без пересборки сайта. */
+/** Только перечисленные поля */
+const pick = (x: Item, ...fields: string[]) =>
+  Object.fromEntries(fields.filter(f => x[f] !== undefined).map(f => [f, x[f]]));
+
+/** GET /start отдаёт то, что нужно сайту сразу, а /cards, /words и другие адреса меняют содержание без пересборки сайта. */
 export async function content(app: FastifyInstance, { store }: { store: Store }) {
   app.get('/content', () => store.list());
+
+  /** Первая загрузка сайта. Примеры, правила и подробности приходят потом, когда открывают таблицу, тему или слово. */
+  app.get('/start', async () => {
+    const all = await store.list();
+    return {
+      lines: all.lines,
+      sheets: all.sheets,
+      topics: all.topics.map(t => ({
+        ...pick(t, 'id', 'l', 'name', 'en', 'short'),
+        ...(Array.isArray(t.check) && t.check.length && { test: true }),
+      })),
+      words: all.words.map(w => pick(w, 'id', 'sheet', 'ru', 'tr', 'ask')),
+    };
+  });
+
+  /** Страница темы: сама тема, её фразы и частые ошибки */
+  app.get<{ Params: { id: string } }>('/topics/:id/page', async (req, reply) => {
+    const { id } = req.params;
+    const [topic, cards, errors] = await Promise.all([
+      store.get('topics', id),
+      store.where('cards', 'topic', id),
+      store.where('errors', 'topic', id),
+    ]);
+    return topic ? { topic, cards, errors } : reply.code(404).send({ error: 'Такой записи нет' });
+  });
 
   /** Текст ошибки, если запись ссылается на то, чего нет */
   const orphan = async (kind: Kind, items: Item[]) => {
@@ -128,7 +167,17 @@ export async function content(app: FastifyInstance, { store }: { store: Store })
     const base = { type: 'object', additionalProperties: false };
     const id = ID[kind] ?? ANY_ID;
 
-    app.get(`/${kind}`, async () => (await store.list(kind))[kind]);
+    if (kind === 'words')
+      // С номером таблицы: только её слова и без подробностей
+      app.get<{ Querystring: { sheet?: number } }>(
+        '/words',
+        { schema: { querystring: { type: 'object', properties: { sheet: { type: 'integer', minimum: 0, maximum: 999 } } } } },
+        async req =>
+          req.query.sheet === undefined
+            ? (await store.list('words')).words
+            : store.where('words', 'sheet', String(req.query.sheet)),
+      );
+    else app.get(`/${kind}`, async () => (await store.list(kind))[kind]);
 
     app.get<{ Params: { id: string } }>(
       `/${kind}/:id`,
